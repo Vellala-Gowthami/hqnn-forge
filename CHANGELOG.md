@@ -902,6 +902,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs on other data, folds or labels with "`--against` is paired by fold index, …", where it
   said "Device − ideal is paired by fold index, …" whatever the two files were. What each
   refusal checks and names before that is unchanged (#845, #856)
+- The scalar arguments of `hqnn_forge.rydberg` validated as finite numbers take numbers only,
+  as `t` and `gamma` of `evolve` do since #770: a tensor or array, also 0-d, is refused with a
+  message that says so and names `.item()` for one element whose value would be accepted, or
+  the shape for more, instead of calling a valid value "not a finite number". This covers
+  `c6` of `rydberg_hamiltonian`, `interaction_matrix`, `blockade_radius` and
+  `RydbergFeatureMap`, `omega` of `blockade_radius`, `PulseEncoding` and
+  `GlobalDrivePulseEncoding`, `spacing` of `chain`, `ring` and `grid`, `blockade_radius` of the
+  register's graph methods, the encoding layers and the classifier trunk, `delta_max`,
+  `delta_local`, and `omega_max`, `c6`, `detuning_max`, `local_detuning_max` and
+  `segment_duration` of `AnalogRydbergLayer`. A list or tuple holding a tensor that requires
+  grad, or a forward-mode dual tensor, for `omega`, `delta` or `phase` of
+  `rydberg_hamiltonian` raises a `TypeError` naming `torch.stack(...)`: torch raised for the
+  first, and the second lost its tangent without an error (`jvp` saw a zero derivative). A
+  list of constant tensors converts as before. `X` of the encodings' `detunings`, and so of
+  `RydbergFeatureMap.transform`, `states`, `step_count` and `to_braket_ahs`, whose result
+  carries no gradient, reads such a list as its values, as it reads one tensor: a list of
+  tensors that require grad no longer raises torch's `RuntimeError`, and a list of the tensors
+  of a `torch.func` transform, which NumPy cannot read, raises a `TypeError` naming
+  `torch.stack(...)`. `interactions` and `correlations` of `RydbergFeatureMap` still refuse a
+  NumPy bool, now naming `bool(...)` (#527, #867)
 
 ### Fixed
 - `apply_shots(model, None)` and a `shot_sweep` with `None` in `shots` raise the same
@@ -1266,6 +1286,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   order of the heads, that has it, as B's are since #861. Only lines put together by hand are
   affected (the runner writes every head of A at every grid point): every committed result
   prints what it printed before (#863, #866)
+- `hqnn_forge.rydberg` names the argument when it refuses input it cannot convert: `None`, text
+  or other objects for `positions`, `omega`, `delta`, `phase` or `X` raise
+  `TypeError: <name> must hold real numbers`, and a ragged list
+  `ValueError: <name> must be rectangular`, where NumPy or torch raised. An `int` beyond the
+  float range (`10**400`) is refused with the documented `ValueError` instead of an
+  `OverflowError`, and one beyond `int64` but in range is read as its float. An `int` too long
+  for Python to write out (`10**5000`, over 4300 digits) is shown by its number of digits in the
+  refusal of a numeric argument, where Python's own `ValueError` named no argument. A NumPy
+  array is copied, so a read-only one no longer warns. `blockade_radius` refuses a `c6/omega`
+  that overflows or underflows (it returned `inf` or 0), `interaction_matrix` reports the
+  distance of a pair too close for `float64` (it printed 0 µm for atoms `1e-200` µm apart), and
+  `RydbergFeatureMap` names `encoding` for a wrong key of an `encoding` dict (#527, #867)
 
 ### Removed
 - `PCANormalizer`'s `copy` option, which never had an effect (#77)
