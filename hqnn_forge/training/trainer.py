@@ -258,8 +258,7 @@ def train_model(
     max_epochs:
         Upper bound on the number of epochs.  Must be an integer >= 1;
         booleans and floats, including whole-valued floats, are rejected
-        with ``ValueError``. NumPy integers are accepted.
-        Default: 100.
+        with ``ValueError``.  NumPy integers are accepted.  Default: 100.
     batch_size:
         Mini-batch size: an integer >= 1.  Booleans and floats, including
         whole-valued floats such as ``8.0``, are rejected with ``ValueError``;
