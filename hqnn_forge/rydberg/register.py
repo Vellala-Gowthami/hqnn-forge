@@ -178,6 +178,10 @@ def _real_tensor(value: Any, name: str, *, detached: bool = False) -> torch.Tens
     numbers (``None``, text, other objects), and ``ValueError`` for a ragged
     nesting of sequences, of which NumPy builds no array.
 
+    A tensor on MPS raises ``TypeError`` naming the argument and ``.cpu()``
+    (#528): MPS has no ``float64``, and torch's own error for the conversion
+    does not say which argument it was.
+
     A list or tuple holding a tensor that would take a derivative along (one
     that requires grad while grad mode is on, or a dual tensor of forward
     mode) raises ``TypeError`` naming ``torch.stack(...)`` (#527): NumPy
@@ -238,7 +242,23 @@ def _real_tensor(value: Any, name: str, *, detached: bool = False) -> torch.Tens
         return torch.from_numpy(floats)
     if value.is_complex() or value.dtype == torch.bool:
         raise TypeError(f"{name} must hold real numbers; got dtype {value.dtype}.")
+    _refuse_mps(value, name)
     return value.to(torch.float64)
+
+
+def _refuse_mps(value: torch.Tensor, name: str) -> None:
+    """
+    A ``TypeError`` naming ``name``, ``float64`` and ``.cpu()`` for a tensor on MPS (#528).
+
+    torch's own ``TypeError`` for the conversion to ``float64``, which MPS
+    lacks, names no argument.
+    """
+    if value.device.type == "mps":
+        raise TypeError(
+            f"{name} must be on a device with float64, in which the Rydberg model is "
+            f"computed; got a tensor on {value.device}, and MPS has no float64. Pass "
+            f"{name}.cpu() to compute on the CPU."
+        )
 
 
 def _real_elements(array: np.ndarray, name: str) -> np.ndarray:
@@ -315,8 +335,9 @@ class AtomRegister:
     Raises
     ------
     TypeError
-        If ``positions`` is complex or boolean, or holds something other
-        than real numbers (``None``, text, other objects).
+        If ``positions`` is complex or boolean, holds something other than
+        real numbers (``None``, text, other objects), or is a tensor on MPS,
+        which has no ``float64``: pass ``positions.cpu()``.
     ValueError
         If ``positions`` is ragged (rows of different lengths), does not have
         shape ``(n_atoms, 2)`` with at least one atom, carries a derivative

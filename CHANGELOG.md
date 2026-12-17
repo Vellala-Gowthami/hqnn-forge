@@ -922,6 +922,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of a `torch.func` transform, which NumPy cannot read, raises a `TypeError` naming
   `torch.stack(...)`. `interactions` and `correlations` of `RydbergFeatureMap` still refuse a
   NumPy bool, now naming `bool(...)` (#527, #867)
+- `rydberg_hamiltonian` follows torch's device rule for `omega`, `delta` and `phase`: tensors
+  on different devices raise a `ValueError` naming both, where `omega` and `phase` were moved
+  to the device of `delta` without notice, and a Python or NumPy number, list, NumPy array or
+  0-d CPU tensor follows the device of the other arguments. A CUDA `omega` with a list `delta`
+  now gives a CUDA matrix, not a CPU one; when `delta` is a tensor the matrix stays on its
+  device (#528, #869)
 
 ### Fixed
 - `apply_shots(model, None)` and a `shot_sweep` with `None` in `shots` raise the same
@@ -1298,6 +1304,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that overflows or underflows (it returned `inf` or 0), `interaction_matrix` reports the
   distance of a pair too close for `float64` (it printed 0 µm for atoms `1e-200` µm apart), and
   `RydbergFeatureMap` names `encoding` for a wrong key of an `encoding` dict (#527, #867)
+- `hqnn_forge.rydberg` refuses a tensor on MPS for `positions`, `omega`, `delta`, `phase` or `X`
+  with `TypeError: <name> must be on a device with float64 …`, naming `.cpu()`, where torch's
+  own `TypeError` for the conversion to `float64`, which MPS lacks, named no argument (#528, #869)
 
 ### Removed
 - `PCANormalizer`'s `copy` option, which never had an effect (#77)

@@ -23,6 +23,8 @@ import pennylane as qml
 import pytest
 import torch
 from torch.autograd import forward_ad
+from torch.overrides import TorchFunctionMode
+from torch.utils._pytree import tree_flatten
 
 from hqnn_forge.rydberg import DEFAULT_C6, MAX_ATOMS, AtomRegister, rydberg_hamiltonian
 
@@ -859,3 +861,341 @@ class TestPhase:
             rydberg_hamiltonian(self.REGISTER, 1.0, [0.0] * 3, c6=1.0, phase=torch.tensor(1j))
         with pytest.raises(ValueError, match="phase must be a scalar"):
             rydberg_hamiltonian(self.REGISTER, 1.0, [0.0] * 3, c6=1.0, phase=[0.0, 0.0])
+
+
+class _OnMps(torch.Tensor):
+    """A CPU tensor that reports the MPS device, which neither CI nor Linux has."""
+
+    @property
+    def device(self) -> torch.device:  # type: ignore[override]
+        return torch.device("mps")
+
+
+def on_mps(tensor: torch.Tensor) -> torch.Tensor:
+    """``tensor``'s values, reporting ``device(type='mps')`` as a tensor on MPS would."""
+    return torch.Tensor._make_subclass(_OnMps, tensor)
+
+
+def mps_refusal(name: str) -> str:
+    """The message of the MPS refusal for the argument ``name``, typed in."""
+    return (
+        f"{name} must be on a device with float64, in which the Rydberg model is computed; "
+        f"got a tensor on mps, and MPS has no float64. Pass {name}.cpu() to compute on the CPU."
+    )
+
+
+class TestMps:
+    """
+    #528: MPS has no ``float64``, so a tensor on it is refused naming the argument and the reason.
+
+    Before, ``value.to(torch.float64)`` in ``_real_tensor`` raised torch's own
+    ``TypeError`` ("Cannot convert a MPS Tensor to float64 dtype …"), which
+    names no argument.  No runner has MPS: ``on_mps`` is a CPU tensor whose
+    ``device`` says ``mps``, which is all the check reads.  Following the hint
+    gives the matrix typed in: one atom, ``Ω = 2``, ``Δ = 0.5``, ``φ = 0``,
+    ``[[0, 1], [1, −0.5]]``.
+    """
+
+    ONE = AtomRegister([[0.0, 0.0]])
+
+    @pytest.mark.parametrize("name", ["omega", "delta", "phase"])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+    def test_a_pulse_argument_on_mps_is_refused_naming_float64(
+        self, name: str, dtype: torch.dtype
+    ) -> None:
+        values: dict[str, Any] = {
+            "omega": torch.tensor(2.0, dtype=dtype),
+            "delta": torch.tensor([0.5], dtype=dtype),
+            "phase": torch.tensor(0.0, dtype=dtype),
+        }
+        arguments: dict[str, Any] = {**values, name: on_mps(values[name])}
+        assert arguments[name].device.type == "mps"
+        with pytest.raises(TypeError, match=f"^{re.escape(mps_refusal(name))}$"):
+            rydberg_hamiltonian(self.ONE, c6=1.0, **arguments)
+        h = rydberg_hamiltonian(self.ONE, c6=1.0, **values)
+        assert torch.equal(h, single_atom(2.0, 0.5))
+
+    def test_register_positions_on_mps_are_refused_naming_float64(self) -> None:
+        """The register shares the conversion; at 5 µm, ``V_01 = 1e6 / 5^6 = 64``."""
+        positions = torch.tensor([[0.0, 0.0], [5.0, 0.0]], dtype=torch.float32)
+        with pytest.raises(TypeError, match=f"^{re.escape(mps_refusal('positions'))}$"):
+            AtomRegister(on_mps(positions))
+        assert AtomRegister(positions).interaction_matrix(1e6)[0, 1].item() == 64.0
+
+    def test_inputs_on_mps_are_refused_naming_float64(self) -> None:
+        """``X`` of the encodings shares it too; ``Δ = Δ_max σ(0) = 2 · 1/2 = 1``."""
+        from hqnn_forge.rydberg import PulseEncoding
+
+        encoding = PulseEncoding(1, omega=1.0, delta_max=2.0)
+        x = torch.zeros(1, 1, dtype=torch.float32)
+        with pytest.raises(TypeError, match=f"^{re.escape(mps_refusal('X'))}$"):
+            encoding.detunings(on_mps(x))
+        assert encoding.detunings(x).tolist() == [[1.0]]
+
+
+def device_refusal(first: str, first_device: str, second: str, second_device: str) -> str:
+    """The message of the refusal of two tensors on different devices, typed in."""
+    return (
+        f"{first} and {second} must be on one device, as torch requires of the tensors of one "
+        f"computation; got {first} on {first_device} and {second} on {second_device}. Move one "
+        f"with .to(...); a Python number, list or NumPy array, or a 0-d CPU tensor, follows "
+        f"the other arguments' device."
+    )
+
+
+class OneDevicePerCall(TorchFunctionMode):
+    """
+    Records each torch call given tensors on two devices, a 0-d CPU tensor excepted.
+
+    That is the pair torch refuses on real devices; the meta device does not
+    refuse it in every operation (``matmul`` takes a CPU operand), so a test on
+    meta reads the record instead.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.mixed: list[tuple[str, list[str]]] = []
+
+    def __torch_function__(
+        self,
+        func: Callable[..., Any],
+        types: Any,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        kwargs = kwargs or {}
+        leaves, _ = tree_flatten((args, kwargs))
+        devices = {
+            str(leaf.device)
+            for leaf in leaves
+            if isinstance(leaf, torch.Tensor)
+            and not (leaf.ndim == 0 and leaf.device.type == "cpu")
+        }
+        if len(devices) > 1:
+            self.mixed.append((getattr(func, "__name__", repr(func)), sorted(devices)))
+        return func(*args, **kwargs)
+
+
+class TestDevices:
+    """
+    #528: ``omega``, ``delta`` and ``phase`` follow torch's rule for one computation.
+
+    Tensors on different devices are refused naming both; a number, list,
+    NumPy array or 0-d CPU tensor (a number to torch) follows the others.  CI
+    has no GPU: the refusal reads only ``.device`` and ``.ndim``, so the meta
+    device, which holds no values, exercises it on the CPU, and the choice of
+    the device is checked on :func:`_pulse_device` itself.  The matrix on CUDA
+    is checked where a GPU exists.
+
+    Every value is dyadic, so each entry is exact in any order of summation:
+    a chain of 3 atoms 2 µm apart with ``C6 = 64`` has ``V_01 = V_12 = 64/2⁶ = 1``
+    and ``V_02 = 64/4⁶ = 1/64``, ``Δ = (0.5, 0.25, 0.75)`` and ``Ω = 2``.
+    """
+
+    CHAIN = AtomRegister.chain(3, spacing=2.0)
+    C6 = 64.0
+    DELTA = [0.5, 0.25, 0.75]
+
+    @classmethod
+    def expected(cls) -> torch.Tensor:
+        """The Kronecker sum of ``[[0, 1], [1, −Δ_i]]`` plus ``Σ_{i<j} V_ij b_i b_j``, by hand."""
+        v = {(0, 1): 1.0, (1, 2): 1.0, (0, 2): 1 / 64}
+        h = kronecker_sum([single_atom(2.0, d) for d in cls.DELTA])
+        for k in range(8):
+            b = [(k >> (2 - i)) & 1 for i in range(3)]
+            h[k, k] += sum(vij * b[i] * b[j] for (i, j), vij in v.items())
+        return h
+
+    def test_the_expected_matrix_is_the_cpu_matrix(self) -> None:
+        h = rydberg_hamiltonian(self.CHAIN, 2.0, self.DELTA, c6=self.C6)
+        assert torch.equal(h, self.expected())
+        assert h[7, 7].item() == -(0.5 + 0.25 + 0.75) + 1 + 1 + 1 / 64
+
+    @pytest.mark.parametrize(
+        ("arguments", "refusal"),
+        [
+            (
+                {"omega": torch.ones(3, device="meta"), "delta": torch.zeros(3)},
+                ("delta", "cpu", "omega", "meta"),
+            ),
+            (
+                {"omega": torch.ones(3), "delta": torch.zeros(3, device="meta")},
+                ("delta", "meta", "omega", "cpu"),
+            ),
+            (
+                {"omega": 2.0, "delta": torch.zeros(3), "phase": torch.zeros(3, device="meta")},
+                ("delta", "cpu", "phase", "meta"),
+            ),
+            # A 0-d tensor counts as a number only on the CPU, as in torch.
+            (
+                {"omega": torch.tensor(2.0, device="meta"), "delta": torch.zeros(3)},
+                ("delta", "cpu", "omega", "meta"),
+            ),
+            (
+                {
+                    "omega": torch.ones(3, device="meta"),
+                    "delta": [0.0] * 3,
+                    "phase": torch.ones(3),
+                },
+                ("omega", "meta", "phase", "cpu"),
+            ),
+        ],
+    )
+    def test_tensors_on_different_devices_are_refused_naming_both(
+        self, arguments: dict[str, Any], refusal: tuple[str, str, str, str]
+    ) -> None:
+        with pytest.raises(ValueError, match=f"^{re.escape(device_refusal(*refusal))}$"):
+            rydberg_hamiltonian(self.CHAIN, c6=self.C6, **arguments)
+
+    def test_torch_itself_refuses_the_same_pairs(self) -> None:
+        """The rule is torch's: two devices raise, a 0-d CPU tensor joins the other device."""
+        meta = torch.ones(3, device="meta")
+        assert (torch.tensor(2.0) * meta).device.type == "meta"
+        with pytest.raises(RuntimeError):
+            _ = torch.ones(3) * meta
+        with pytest.raises(RuntimeError):
+            _ = torch.tensor(2.0, device="meta") * torch.ones(3)
+
+    @pytest.mark.parametrize(
+        ("arguments", "device"),
+        [
+            ({"delta": [0.0] * 3, "omega": 2.0, "phase": 0.0}, "cpu"),
+            ({"delta": np.zeros(3), "omega": torch.tensor(2.0), "phase": 0.0}, "cpu"),
+            ({"delta": torch.zeros(3), "omega": torch.ones(3), "phase": 0.0}, "cpu"),
+            ({"delta": torch.zeros(3, device="meta"), "omega": 2.0, "phase": 0.0}, "meta"),
+            (
+                {
+                    "delta": torch.zeros(3, device="meta"),
+                    "omega": torch.tensor(2.0),
+                    "phase": torch.tensor(0.0),
+                },
+                "meta",
+            ),
+            ({"delta": [0.0] * 3, "omega": torch.ones(3, device="meta"), "phase": 0.0}, "meta"),
+            (
+                {"delta": np.zeros(3), "omega": 2.0, "phase": torch.tensor(0.0, device="meta")},
+                "meta",
+            ),
+        ],
+    )
+    def test_numbers_lists_arrays_and_0d_cpu_tensors_follow_the_tensor_arguments(
+        self, arguments: dict[str, Any], device: str
+    ) -> None:
+        from hqnn_forge.rydberg.hamiltonian import _pulse_device
+
+        assert _pulse_device(**arguments) == torch.device(device)
+
+    def test_a_0d_cpu_tensor_gives_the_matrix_of_its_number(self) -> None:
+        h = rydberg_hamiltonian(
+            self.CHAIN,
+            torch.tensor(2.0),
+            np.array(self.DELTA),
+            c6=self.C6,
+            phase=torch.tensor(0.0),
+        )
+        assert h.device.type == "cpu"
+        assert torch.equal(h, self.expected())
+
+    def test_mps_is_refused_before_the_devices_are_compared(self) -> None:
+        """An MPS ``omega`` with a CPU ``delta`` gets the MPS refusal, which names the fix."""
+        with pytest.raises(TypeError, match=f"^{re.escape(mps_refusal('omega'))}$"):
+            rydberg_hamiltonian(self.CHAIN, on_mps(torch.ones(3)), torch.zeros(3), c6=self.C6)
+
+    @pytest.mark.parametrize(
+        ("arguments", "shape"),
+        [
+            ({"omega": torch.ones(3, device="meta"), "delta": [0.5, 0.25, 0.75]}, (8, 8)),
+            ({"omega": 2.0, "delta": torch.zeros(3, device="meta")}, (8, 8)),
+            (
+                {
+                    "omega": torch.tensor(2.0),
+                    "delta": torch.zeros(5, 3, device="meta"),
+                    "phase": torch.tensor(0.0),
+                },
+                (5, 8, 8),
+            ),
+            (
+                {
+                    "omega": 2.0,
+                    "delta": np.zeros((4, 3)),
+                    "phase": torch.zeros(4, 1, device="meta"),
+                },
+                (4, 8, 8),
+            ),
+        ],
+    )
+    def test_the_matrix_is_built_on_the_chosen_device(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        arguments: dict[str, Any],
+        shape: tuple[int, ...],
+    ) -> None:
+        """
+        The body builds the matrix on the device ``_pulse_device`` chose.
+
+        The meta device holds no values, so the finiteness check, which reads
+        them, is left out; the rest runs as on a GPU.  A body that kept the
+        device of ``delta`` (a CPU list here) fails here on CI, which has no
+        GPU.  Meta's ``matmul`` does not compare devices, so every torch call
+        of the body is watched for tensors on two devices, a 0-d CPU tensor
+        excepted as in torch: an interaction matrix left on the CPU fails
+        here too, not only in the CUDA test below.
+        """
+        import hqnn_forge.rydberg.hamiltonian as hamiltonian
+        from hqnn_forge.rydberg.register import _real_tensor
+
+        def unchecked(value: Any, name: str, *, detached: bool = False) -> torch.Tensor:
+            return _real_tensor(value, name, detached=detached)
+
+        monkeypatch.setattr(hamiltonian, "_finite_tensor", unchecked)
+        with OneDevicePerCall() as calls:
+            h = rydberg_hamiltonian(self.CHAIN, c6=self.C6, **arguments)
+        assert calls.mixed == []
+        assert h.device.type == "meta"
+        assert h.dtype == C128
+        assert tuple(h.shape) == shape
+
+    @pytest.mark.may_skip  # no CUDA device on the CI runners
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+    def test_on_cuda_the_matrix_equals_the_cpu_matrix_entry_by_entry(self) -> None:
+        cuda = torch.device("cuda", torch.cuda.current_device())
+        expected = self.expected()
+        delta = torch.tensor(self.DELTA, dtype=torch.float64)
+        calls: list[dict[str, Any]] = [
+            {"omega": torch.tensor(2.0, device=cuda), "delta": delta.to(cuda)},
+            {"omega": 2.0, "delta": delta.to(cuda)},
+            # 0-d CPU tensors are numbers to torch, and to the rule.
+            {"omega": torch.tensor(2.0), "delta": delta.to(cuda), "phase": torch.tensor(0.0)},
+            # A list follows the tensor: a CUDA matrix, which was a CPU one before #528.
+            {"omega": torch.full((3,), 2.0, device=cuda), "delta": self.DELTA},
+            {"omega": 2.0, "delta": self.DELTA, "phase": torch.zeros(3, device=cuda)},
+        ]
+        for arguments in calls:
+            h = rydberg_hamiltonian(self.CHAIN, c6=self.C6, **arguments)
+            assert h.device == cuda
+            assert h.dtype == C128
+            assert torch.equal(h.cpu(), expected)
+
+        # A derivative reaches a CPU omega through the move: Σ of the real entries
+        # holds Ω/2 at 2 · 4 entries per atom, so its derivative is 3 · 8/2 = 12.
+        omega = torch.tensor(2.0, requires_grad=True)
+        h = rydberg_hamiltonian(self.CHAIN, omega, delta.to(cuda), c6=self.C6)
+        (grad,) = torch.autograd.grad(h.real.sum(), omega)
+        assert grad.device.type == "cpu"
+        assert grad.item() == 12.0
+
+        name = str(cuda)
+        refused: list[tuple[dict[str, Any], tuple[str, str, str, str]]] = [
+            (
+                {"omega": torch.ones(3, device=cuda), "delta": delta},
+                ("delta", "cpu", "omega", name),
+            ),
+            ({"omega": torch.ones(3), "delta": delta.to(cuda)}, ("delta", name, "omega", "cpu")),
+            (
+                {"omega": torch.tensor(2.0, device=cuda), "delta": delta},
+                ("delta", "cpu", "omega", name),
+            ),
+        ]
+        for arguments, refusal in refused:
+            with pytest.raises(ValueError, match=f"^{re.escape(device_refusal(*refusal))}$"):
+                rydberg_hamiltonian(self.CHAIN, c6=self.C6, **arguments)
