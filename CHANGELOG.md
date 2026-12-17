@@ -670,6 +670,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writes to Aquila's 1 ns `timeResolution`, the step a device runs. It is the `float` nearest
   a multiple of 0.001 µs, so `step < AQUILA_LIMITS.min_time_step` compares exactly. It needs
   no Braket SDK (#853, #858)
+- `hqnn_forge.preprocessing.standardise_features(features, fit_rows)`: every column centred
+  and scaled by its mean and population standard deviation on the fitting rows, a column
+  constant there up to rounding only centred. The rule, and its bound with the derivation in
+  the docstring, are those of `examples/benchmark_rydberg_features.py` (#580, #682); see
+  *Fixed* for `run_benchmark`. `standardise_with_centred_columns(features, fit_rows)` returns
+  the same matrix and the columns that rule only centred although their variance is not 0,
+  read off the mask that divided the features, as `StandardisedFeatures(features,
+  centred_columns)` (#524, #615, #877)
 
 ### Changed
 - `to_braket_ahs` writes a local detuning that Aquila accepts, with the same features: a global
@@ -1332,6 +1340,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cache refuses a directory with a message that names `--no-cache`, and `--prune-cache`
   refuses to prune. An edit of the script between Python reading it and the first digest is
   still not seen (#574, #875)
+- `run_benchmark` standardises every fold and every tuning trial with
+  `hqnn_forge.preprocessing.standardise_features`, so a column constant on the fitting rows up
+  to rounding (`1.5` and `1.5 ± 2⁻⁵²`, say, whose σ is at most 2⁻⁵² but not 0) is only centred.
+  It used to be divided by that σ, which made its rounding noise a feature of unit variance in
+  both models' training. Other columns are standardised to within rounding of before: the
+  column sums are now pairwise, which makes the mean more accurate, and the float64 values
+  differ by the rounding error of the old row-by-row sums, which grows with `|μ|/σ` (in random
+  columns up to about 10⁻¹⁴ at `|μ|/σ` = 1 and 10⁻⁸ at 10⁶). The float32 inputs the models
+  train on, and so the results, stay the same except where such a difference crosses a
+  float32 rounding boundary: rare, and mostly in columns whose mean is large against their
+  spread (`|μ|/σ` above about 10³). There a share of the inputs moves (on 200 to 10⁴ rows, up
+  to 0.02 % at 10³ and 2 to 9 % at 10⁶), each by one float32 step, or by at most 3·10⁻⁸ if it
+  is smaller than ½, and the results can change too. On the datasets checked, the
+  seeded test runs included, they are unchanged.
+  `examples/does_the_quantum_layer_help.py` imports the function from the library instead of
+  from the Rydberg benchmark script, so it runs on its own, and the Rydberg benchmark script
+  imports it and `standardise_with_centred_columns` instead of keeping its own copy of the
+  rule; its `raw_constant_columns`, `feature_constant_columns` and every other number are
+  unchanged (#524, #615, #877)
 
 ### Removed
 - `PCANormalizer`'s `copy` option, which never had an effect (#77)
