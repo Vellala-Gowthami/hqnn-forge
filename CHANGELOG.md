@@ -1381,6 +1381,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   once the first grid point's register or pulse was built, `n_steps` was checked only at a
   grid point with `γ > 0`, `n_samples` only when the positive control was drawn and the seeds
   only where a generator was made from them (#871, #886)
+- `evolve` refuses `hamiltonian` and `rho0` on different devices with a `ValueError` naming
+  both, before any value is read, where torch's mixed-device `RuntimeError`, which names
+  neither, came after the eigendecomposition; a tensor on MPS gets the `TypeError` of
+  `rydberg_hamiltonian`, naming the argument and `.cpu()` (#870, #883)
 
 ### Removed
 - `PCANormalizer`'s `copy` option, which never had an effect (#77)
