@@ -693,6 +693,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   interactions too, so that the offsets stay the same, and `jitter_samples` keeps their bound
   `(2^63 - 1) // (16 N)` there as well; with `detuning_jitter` alone it is at most
   `(2^63 - 1) // (8 N)`, for the `(K, N)` `float64` offsets (#884, #889, #898)
+- Trained analog arms in `examples/benchmark_rydberg_features.py`: `--arms … A-hybrid
+  B-hybrid` trains the pulse of an `AnalogRydbergLayer` with a linear head at every grid point
+  of arm A, with arm A's register, Ω, `C6` and dephasing rate and with and without
+  interactions, starting from arm A's (or B's) π pulse, on the folds, seeds and tuning budget
+  of `D-hybrid`. Their lines record the layer's settings and `n_parameters_split` (pulse `3K`,
+  head `N + 1`); `B-hybrid` is reused across `V/Ω` and the geometries as arm B is, and
+  neither uses the feature cache. They run only when named, so the default arms and every
+  line of a run without them are unchanged. `examples/summarise_rydberg_benchmark.py` pairs
+  `A-hybrid` with arm A's linear head and with `B-hybrid` by fold in the same Holm family
+  (#891, #900)
 
 ### Changed
 - `to_braket_ahs` writes a local detuning that Aquila accepts, with the same features: a global
