@@ -678,6 +678,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the same matrix and the columns that rule only centred although their variance is not 0,
   read off the mask that divided the features, as `StandardisedFeatures(features,
   centred_columns)` (#524, #615, #877)
+- `detuning_jitter=σ_Δ` and `rabi_spread=s` on `RydbergFeatureMap`: a detuning offset
+  `σ_Δ w_ki` (rad/µs) of each atom in each realisation, random from shot to shot (Doppler
+  shifts) and averaged over the same `K` realisations as `position_jitter`, and one static
+  pattern `Ω (1 + s u_i)` of the atoms' Rabi frequencies, the spread over the array that
+  Aquila's datasheet gives as 0.02 RMS, not averaged. Both are drawn from `jitter_seed`
+  (required with either; `jitter_samples` only with `detuning_jitter` or `position_jitter`),
+  the pattern first, so a config without them draws the displacements it drew before.
+  `get_config()` records them only when above 0, `step_count` takes its count from every
+  realisation, and with both at 0 the map is the one without them, bit for bit. The
+  benchmark runner gains `--detuning-jitter` and `--rabi-spread`, records both in every
+  line's settings and in the summaries' device model, and the Aquila preset sets them to
+  0.18 rad/µs and 0.02. With `position_jitter` the displacements are drawn without
+  interactions too, so that the offsets stay the same, and `jitter_samples` keeps their bound
+  `(2^63 - 1) // (16 N)` there as well; with `detuning_jitter` alone it is at most
+  `(2^63 - 1) // (8 N)`, for the `(K, N)` `float64` offsets (#884, #889, #898)
 
 ### Changed
 - `to_braket_ahs` writes a local detuning that Aquila accepts, with the same features: a global
@@ -1403,8 +1418,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `shots` of `RydbergFeatureMap.transform` at `2^60 - 1` for the `int64` draw, or at
   `(2^63 - 1) // (8 N)` with a readout error, for the `(S, N)` `float64` flips; and `n_steps`
   of `evolve`, `RydbergFeatureMap` and `AnalogRydbergLayer` with `gamma > 0` below
-  `2^1024 - 2^970`, the counts for which the step `t / n_steps` is a `float64`. Without
-  interactions `jitter_samples`, and at `gamma = 0` `n_steps`, still take any count (#884, #894)
+  `2^1024 - 2^970`, the counts for which the step `t / n_steps` is a `float64`. At
+  `gamma = 0` `n_steps` still takes any count; for `jitter_samples` without interactions see
+  `detuning_jitter` in *Added* (#884, #894)
 
 ### Removed
 - `PCANormalizer`'s `copy` option, which never had an effect (#77)
